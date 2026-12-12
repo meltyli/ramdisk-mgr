@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Creates the RAM disk directory structure and Downloads symlink, and provides
-# commands to report RAM disk usage, clear a folder, or unmount the RAM disk.
+# Create the RAM disk directory structure and Downloads symlink, report usage,
+# clear a top-level folder, or unmount the RAM disk.
 
 # Customise the RAM disk location here.
 RAMDISK="/mnt/ramdisk"
@@ -35,7 +35,7 @@ EOF
 }
 
 get_ramdisk_mount_id() {
-    # Validate the mount and return its mount ID.
+    # Require a single tmpfs mount rooted at the filesystem root.
     local mount_info
 
     if ! mountpoint -q -- "$RAMDISK"; then
@@ -43,11 +43,11 @@ get_ramdisk_mount_id() {
         return 1
     fi
 
-    mount_info=$(findmnt -rn -o ID,FSTYPE \
+    mount_info=$(findmnt -rn -o ID,FSTYPE,FSROOT \
         --mountpoint "$RAMDISK") || return 1
 
-    if [[ ! "$mount_info" =~ ^([0-9]+)[[:blank:]]+tmpfs$ ]]; then
-        echo "Error: $RAMDISK is not an unambiguous tmpfs mount." >&2
+    if [[ ! "$mount_info" =~ ^([0-9]+)[[:blank:]]+tmpfs[[:blank:]]+/$ ]]; then
+        echo "Error: $RAMDISK is not an unambiguous tmpfs root mount." >&2
         return 1
     fi
 
@@ -55,7 +55,6 @@ get_ramdisk_mount_id() {
 }
 
 require_same_mount() {
-    # Ensure the mount has not changed since the initial check.
     local current_id
 
     current_id=$(get_ramdisk_mount_id) || return 1
@@ -74,28 +73,37 @@ require_no_submounts() {
         --mountpoint "$RAMDISK") || return 1
 
     if [[ "$mount_ids" != "$1" ]]; then
-        echo "Error: Nested mounts detected inside $RAMDISK." >&2
+        echo "Error: Unexpected mount layout at $RAMDISK." >&2
         return 1
     fi
 }
 
 setup_ramdisk() {
-    local mount_id dir resolved
+    local mount_id dir resolved link_target
+    local create_link=0
 
     mount_id=$(get_ramdisk_mount_id) || return 1
     require_no_submounts "$mount_id" || return 1
 
     echo "Initialising RAM disk structure..."
 
-    # Do not overwrite an existing real file or directory.
-    if [[ -e "$DOWNLOADS_LINK" && ! -L "$DOWNLOADS_LINK" ]]; then
+    # Preserve an existing correct symlink; reject other destinations.
+    if [[ -L "$DOWNLOADS_LINK" ]]; then
+        IFS= read -r -d '' link_target < <(readlink -z -- "$DOWNLOADS_LINK") || return 1
+        if [[ "$link_target" != "$DOWNLOADS_TARGET" ]]; then
+            echo "Error: Unexpected symlink at $DOWNLOADS_LINK. Correct it manually." >&2
+            return 1
+        fi
+    elif [[ -e "$DOWNLOADS_LINK" ]]; then
         echo "Error: $DOWNLOADS_LINK exists and is not a symlink." >&2
         return 1
+    else
+        create_link=1
     fi
 
-    # Reject configured paths that resolve outside their intended location.
+    # Validate all configured paths before creating any directories.
     for dir in "${DIRS[@]}"; do
-        resolved=$(realpath -m -- "$dir") || return 1
+        IFS= read -r -d '' resolved < <(realpath -zm -- "$dir") || return 1
 
         if [[ "$resolved" != "$dir" || "$resolved" != "$RAMDISK/"* ]]; then
             echo "Error: Unsafe directory path: $dir" >&2
@@ -104,13 +112,16 @@ setup_ramdisk() {
     done
 
     require_same_mount "$mount_id" || return 1
+    require_no_submounts "$mount_id" || return 1
 
     for dir in "${DIRS[@]}"; do
         mkdir -p -- "$dir" || return 1
     done
 
-    mkdir -p -- "$(dirname "$DOWNLOADS_LINK")" || return 1
-    ln -sfnT -- "$DOWNLOADS_TARGET" "$DOWNLOADS_LINK" || return 1
+    if (( create_link )); then
+        mkdir -p -- "$(dirname -- "$DOWNLOADS_LINK")" || return 1
+        ln -sT -- "$DOWNLOADS_TARGET" "$DOWNLOADS_LINK" || return 1
+    fi
 
     echo "RAM disk ready."
 }
@@ -118,14 +129,13 @@ setup_ramdisk() {
 show_status() {
     get_ramdisk_mount_id >/dev/null || return 1
 
-    df -h "$RAMDISK" || return 1
+    df -h -- "$RAMDISK" || return 1
     du -h -x --max-depth=1 -- "$RAMDISK"
 }
 
 clear_folder() {
-    local mount_id
+    local mount_id target confirm
     local folder="${1:-}"
-    local confirm
 
     mount_id=$(get_ramdisk_mount_id) || return 1
     require_no_submounts "$mount_id" || return 1
@@ -140,14 +150,14 @@ clear_folder() {
         return 1
     fi
 
-    local target="$RAMDISK/$folder"
+    target="$RAMDISK/$folder"
 
     if [[ ! -d "$target" || -L "$target" ]]; then
         echo "Error: '$target' must be a real directory." >&2
         return 1
     fi
 
-    read -r -p "Are you sure you want to delete everything inside '$target'? [y/N] " confirm || return 1
+    IFS= read -r -p "Are you sure you want to delete everything inside '$target'? [y/N] " confirm || return 1
 
     case "$confirm" in
         y|Y) ;;
@@ -162,12 +172,11 @@ clear_folder() {
     require_no_submounts "$mount_id" || return 1
 
     if [[ ! -d "$target" || -L "$target" ]]; then
-        echo "Error: Target directory has changed." >&2
+        echo "Error: Target is no longer a real directory." >&2
         return 1
     fi
 
     find -P "$target" -xdev -mindepth 1 -delete || return 1
-
     echo "Cleared contents of $target"
 }
 
@@ -177,7 +186,7 @@ unmount_ramdisk() {
     mount_id=$(get_ramdisk_mount_id) || return 1
     require_no_submounts "$mount_id" || return 1
 
-    # Detect non-directory entries anywhere inside the RAM disk.
+    # Empty directories alone do not trigger the contents warning.
     first_entry=$(find -P "$RAMDISK" \
         -xdev -mindepth 1 ! -type d -printf '1' -quit) || return 1
 
@@ -189,7 +198,7 @@ unmount_ramdisk() {
 
     echo "Unmounting may permanently discard the tmpfs contents."
 
-    read -r -p "Unmount $RAMDISK now? [y/N] " confirm || return 1
+    IFS= read -r -p "Unmount $RAMDISK now? [y/N] " confirm || return 1
 
     case "$confirm" in
         y|Y) ;;
@@ -199,7 +208,6 @@ unmount_ramdisk() {
             ;;
     esac
 
-    # Revalidate the mount after confirmation.
     require_same_mount "$mount_id" || return 1
     require_no_submounts "$mount_id" || return 1
 
@@ -216,15 +224,6 @@ unmount_ramdisk() {
     fi
 
     echo "Unmounted $RAMDISK."
-
-    # Remove only the expected Downloads symlink.
-    if [[ -L "$DOWNLOADS_LINK" ]] &&
-       [[ "$(readlink -- "$DOWNLOADS_LINK")" == "$DOWNLOADS_TARGET" ]]; then
-        unlink -- "$DOWNLOADS_LINK" || {
-            echo "Warning: RAM disk unmounted, but symlink removal failed." >&2
-            return 1
-        }
-    fi
 }
 
 case "${1:-}" in
