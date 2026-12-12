@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Creates the RAM disk directory structure and Downloads symlink, and provides
-# commands to report RAM disk usage or clear a folder inside it.
+# commands to report RAM disk usage, clear a folder, or unmount the RAM disk.
 
 # Customise the RAM disk location here.
 RAMDISK="/mnt/ramdisk"
 
 # Add or remove directory paths here to customise the folders created by init.
 DIRS=(
-"$RAMDISK/downloads"
-"$RAMDISK/scratchpads/davinci resolve"
-"$RAMDISK/scratchpads/agent"
+    "$RAMDISK/downloads"
+    "$RAMDISK/scratchpads/davinci resolve"
+    "$RAMDISK/scratchpads/agent"
 )
 
 # Customise the symlink created by init here.
@@ -17,93 +17,157 @@ DOWNLOADS_LINK="$HOME/Downloads/=tmp="
 DOWNLOADS_TARGET="$RAMDISK/downloads"
 
 show_help() {
-cat <<EOF
+    cat <<EOF
 Usage: ${0##*/} [COMMAND]
 
 Manage the RAM disk directory structure.
 
 Commands:
-init, -i, --init      Create the configured folders and Downloads symlink.
-status, -s, --status  Show RAM disk filesystem and folder usage.
+init, -i, --init          Create the configured folders and Downloads symlink.
+status, -s, --status      Show RAM disk filesystem and folder usage.
 clear, -c, --clear FOLDER
-Delete the contents of a folder inside the RAM disk.
--h, --help            Show this help message.
+                          Delete the contents of a folder inside the RAM disk.
+unmount, -u, --unmount    Confirm and unmount the RAM disk.
+-h, --help                Show this help message.
 
 With no command, initialisation runs.
 EOF
 }
 
+require_ramdisk_mounted() {
+    if ! mountpoint -q -- "$RAMDISK"; then
+        echo "Error: $RAMDISK is not mounted." >&2
+        return 1
+    fi
+
+    local fstype
+    fstype=$(findmnt -n -o FSTYPE --mountpoint "$RAMDISK") || return 1
+
+    if [[ "$fstype" != "tmpfs" ]]; then
+        echo "Error: $RAMDISK is mounted, but its filesystem is '$fstype', not tmpfs." >&2
+        return 1
+    fi
+}
+
 setup_ramdisk() {
-# Create configured directories and recreate the Downloads symlink.
-echo "Initialising RAM disk structure..."
+    # Create configured directories and recreate the Downloads symlink.
+    require_ramdisk_mounted || return 1
 
-for dir in "${DIRS[@]}"; do
-mkdir -p "$dir" || return 1
-done
+    echo "Initialising RAM disk structure..."
 
-mkdir -p "$(dirname "$DOWNLOADS_LINK")" || return 1
-ln -sfn "$DOWNLOADS_TARGET" "$DOWNLOADS_LINK" || return 1
+    for dir in "${DIRS[@]}"; do
+        mkdir -p "$dir" || return 1
+    done
 
-echo "RAM disk ready."
+    mkdir -p "$(dirname "$DOWNLOADS_LINK")" || return 1
+    ln -sfn "$DOWNLOADS_TARGET" "$DOWNLOADS_LINK" || return 1
+
+    echo "RAM disk ready."
 }
 
 show_status() {
-# Display RAM disk filesystem capacity and top-level folder sizes.
-df -h "$RAMDISK" || return 1
-du -sh "$RAMDISK"/* 2>/dev/null
+    # Display RAM disk filesystem capacity and top-level folder sizes.
+    require_ramdisk_mounted || return 1
+
+    df -h "$RAMDISK" || return 1
+    du -sh "$RAMDISK"/* 2>/dev/null
 }
 
 clear_folder() {
-# Confirm before deleting contents; reject paths outside the RAM disk.
-local folder="${1:-}"
+    # Confirm before deleting contents; reject paths outside the RAM disk.
+    require_ramdisk_mounted || return 1
 
-if [[ -z "$folder" ]]; then
-echo "Error: Specify a folder name (e.g., downloads, scratchpad)." >&2
-return 1
-fi
+    local folder="${1:-}"
 
-if [[ "$folder" == */* || "$folder" == "." || "$folder" == ".." ]]; then
-echo "Error: Specify a folder name directly inside $RAMDISK." >&2
-return 1
-fi
+    if [[ -z "$folder" ]]; then
+        echo "Error: Specify a folder name (e.g., downloads, scratchpads)." >&2
+        return 1
+    fi
 
-local target="$RAMDISK/$folder"
+    if [[ "$folder" == */* || "$folder" == "." || "$folder" == ".." ]]; then
+        echo "Error: Specify a folder name directly inside $RAMDISK." >&2
+        return 1
+    fi
 
-if [[ ! -d "$target" ]]; then
-echo "Folder '$folder' does not exist in $RAMDISK." >&2
-return 1
-fi
+    local target="$RAMDISK/$folder"
 
-read -r -p "Are you sure you want to delete everything inside '$target'? [y/N] " confirm
+    if [[ ! -d "$target" ]]; then
+        echo "Folder '$folder' does not exist in $RAMDISK." >&2
+        return 1
+    fi
 
-if [[ "$confirm" == [yY]* ]]; then
-find "$target" -mindepth 1 -delete || return 1
-echo "Cleared contents of $target"
-else
-echo "Cancelled."
-fi
+    read -r -p "Are you sure you want to delete everything inside '$target'? [y/N] " confirm
+
+    if [[ "$confirm" == [yY]* ]]; then
+        find "$target" -mindepth 1 -delete || return 1
+        echo "Cleared contents of $target"
+    else
+        echo "Cancelled."
+    fi
+}
+
+unmount_ramdisk() {
+    require_ramdisk_mounted || return 1
+
+    # Find a regular file anywhere below the mount. Empty directories alone
+    # do not trigger the contents warning.
+    local first_file
+    first_file=$(find "$RAMDISK" -type f -print -quit) || return 1
+
+    if [[ -n "$first_file" ]]; then
+        echo "Warning: $RAMDISK contains files, including files in nested directories."
+        echo "Unmounting will make its contents unavailable; they will be lost."
+    else
+        echo "No files found in $RAMDISK. Empty directories alone do not trigger the contents warning."
+    fi
+
+    read -r -p "Unmount $RAMDISK now? [y/N] " confirm
+    case "$confirm" in
+        y|Y) ;;
+        *)
+            echo "Cancelled."
+            return 0
+            ;;
+    esac
+
+    if (( EUID == 0 )); then
+        umount -- "$RAMDISK" || {
+            echo "Unmount failed. It may be in use; inspect with: sudo fuser -vm $RAMDISK" >&2
+            return 1
+        }
+    else
+        sudo umount -- "$RAMDISK" || {
+            echo "Unmount failed. It may be in use; inspect with: sudo fuser -vm $RAMDISK" >&2
+            return 1
+        }
+    fi
+
+    echo "Unmounted $RAMDISK. Its tmpfs contents have been discarded."
 }
 
 case "${1:-}" in
--h|--help)
-show_help
-exit 0
-;;
+    -h|--help)
+        show_help
+        exit 0
+        ;;
 esac
 
 case "${1:-}" in
-status|-s|--status)
-show_status
-;;
-init|-i|--init|"")
-setup_ramdisk
-;;
-clear|-c|--clear)
-clear_folder "${2:-}"
-;;
-*)
-echo "Unknown command: $1" >&2
-show_help >&2
-exit 1
-;;
+    status|-s|--status)
+        show_status
+        ;;
+    init|-i|--init|"")
+        setup_ramdisk
+        ;;
+    clear|-c|--clear)
+        clear_folder "${2:-}"
+        ;;
+    unmount|-u|--unmount)
+        unmount_ramdisk
+        ;;
+    *)
+        echo "Unknown command: $1" >&2
+        show_help >&2
+        exit 1
+        ;;
 esac
