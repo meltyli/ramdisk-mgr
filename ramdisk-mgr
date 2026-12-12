@@ -34,50 +34,101 @@ With no command, initialisation runs.
 EOF
 }
 
-require_ramdisk_mounted() {
+get_ramdisk_mount_id() {
+    # Validate the mount and return its mount ID.
+    local mount_info
+
     if ! mountpoint -q -- "$RAMDISK"; then
         echo "Error: $RAMDISK is not mounted." >&2
         return 1
     fi
 
-    local fstype
-    fstype=$(findmnt -n -o FSTYPE --mountpoint "$RAMDISK") || return 1
+    mount_info=$(findmnt -rn -o ID,FSTYPE \
+        --mountpoint "$RAMDISK") || return 1
 
-    if [[ "$fstype" != "tmpfs" ]]; then
-        echo "Error: $RAMDISK is mounted, but its filesystem is '$fstype', not tmpfs." >&2
+    if [[ ! "$mount_info" =~ ^([0-9]+)[[:blank:]]+tmpfs$ ]]; then
+        echo "Error: $RAMDISK is not an unambiguous tmpfs mount." >&2
+        return 1
+    fi
+
+    printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
+require_same_mount() {
+    # Ensure the mount has not changed since the initial check.
+    local current_id
+
+    current_id=$(get_ramdisk_mount_id) || return 1
+
+    if [[ "$current_id" != "$1" ]]; then
+        echo "Error: RAM disk mount has changed. Operation aborted." >&2
+        return 1
+    fi
+}
+
+require_no_submounts() {
+    # Reject nested mounts, including same-filesystem bind mounts.
+    local mount_ids
+
+    mount_ids=$(findmnt -rn -R -o ID \
+        --mountpoint "$RAMDISK") || return 1
+
+    if [[ "$mount_ids" != "$1" ]]; then
+        echo "Error: Nested mounts detected inside $RAMDISK." >&2
         return 1
     fi
 }
 
 setup_ramdisk() {
-    # Create configured directories and recreate the Downloads symlink.
-    require_ramdisk_mounted || return 1
+    local mount_id dir resolved
+
+    mount_id=$(get_ramdisk_mount_id) || return 1
+    require_no_submounts "$mount_id" || return 1
 
     echo "Initialising RAM disk structure..."
 
+    # Do not overwrite an existing real file or directory.
+    if [[ -e "$DOWNLOADS_LINK" && ! -L "$DOWNLOADS_LINK" ]]; then
+        echo "Error: $DOWNLOADS_LINK exists and is not a symlink." >&2
+        return 1
+    fi
+
+    # Reject configured paths that resolve outside their intended location.
     for dir in "${DIRS[@]}"; do
-        mkdir -p "$dir" || return 1
+        resolved=$(realpath -m -- "$dir") || return 1
+
+        if [[ "$resolved" != "$dir" || "$resolved" != "$RAMDISK/"* ]]; then
+            echo "Error: Unsafe directory path: $dir" >&2
+            return 1
+        fi
     done
 
-    mkdir -p "$(dirname "$DOWNLOADS_LINK")" || return 1
-    ln -sfn "$DOWNLOADS_TARGET" "$DOWNLOADS_LINK" || return 1
+    require_same_mount "$mount_id" || return 1
+
+    for dir in "${DIRS[@]}"; do
+        mkdir -p -- "$dir" || return 1
+    done
+
+    mkdir -p -- "$(dirname "$DOWNLOADS_LINK")" || return 1
+    ln -sfnT -- "$DOWNLOADS_TARGET" "$DOWNLOADS_LINK" || return 1
 
     echo "RAM disk ready."
 }
 
 show_status() {
-    # Display RAM disk filesystem capacity and top-level folder sizes.
-    require_ramdisk_mounted || return 1
+    get_ramdisk_mount_id >/dev/null || return 1
 
     df -h "$RAMDISK" || return 1
-    du -sh "$RAMDISK"/* 2>/dev/null
+    du -h -x --max-depth=1 -- "$RAMDISK"
 }
 
 clear_folder() {
-    # Confirm before deleting contents; reject paths outside the RAM disk.
-    require_ramdisk_mounted || return 1
-
+    local mount_id
     local folder="${1:-}"
+    local confirm
+
+    mount_id=$(get_ramdisk_mount_id) || return 1
+    require_no_submounts "$mount_id" || return 1
 
     if [[ -z "$folder" ]]; then
         echo "Error: Specify a folder name (e.g., downloads, scratchpads)." >&2
@@ -91,37 +142,13 @@ clear_folder() {
 
     local target="$RAMDISK/$folder"
 
-    if [[ ! -d "$target" ]]; then
-        echo "Folder '$folder' does not exist in $RAMDISK." >&2
+    if [[ ! -d "$target" || -L "$target" ]]; then
+        echo "Error: '$target' must be a real directory." >&2
         return 1
     fi
 
-    read -r -p "Are you sure you want to delete everything inside '$target'? [y/N] " confirm
+    read -r -p "Are you sure you want to delete everything inside '$target'? [y/N] " confirm || return 1
 
-    if [[ "$confirm" == [yY]* ]]; then
-        find "$target" -mindepth 1 -delete || return 1
-        echo "Cleared contents of $target"
-    else
-        echo "Cancelled."
-    fi
-}
-
-unmount_ramdisk() {
-    require_ramdisk_mounted || return 1
-
-    # Find a regular file anywhere below the mount. Empty directories alone
-    # do not trigger the contents warning.
-    local first_file
-    first_file=$(find "$RAMDISK" -type f -print -quit) || return 1
-
-    if [[ -n "$first_file" ]]; then
-        echo "Warning: $RAMDISK contains files, including files in nested directories."
-        echo "Unmounting will make its contents unavailable; they will be lost."
-    else
-        echo "No files found in $RAMDISK. Empty directories alone do not trigger the contents warning."
-    fi
-
-    read -r -p "Unmount $RAMDISK now? [y/N] " confirm
     case "$confirm" in
         y|Y) ;;
         *)
@@ -130,29 +157,80 @@ unmount_ramdisk() {
             ;;
     esac
 
+    # Revalidate the mount and target after confirmation.
+    require_same_mount "$mount_id" || return 1
+    require_no_submounts "$mount_id" || return 1
+
+    if [[ ! -d "$target" || -L "$target" ]]; then
+        echo "Error: Target directory has changed." >&2
+        return 1
+    fi
+
+    find -P "$target" -xdev -mindepth 1 -delete || return 1
+
+    echo "Cleared contents of $target"
+}
+
+unmount_ramdisk() {
+    local mount_id first_entry confirm
+
+    mount_id=$(get_ramdisk_mount_id) || return 1
+    require_no_submounts "$mount_id" || return 1
+
+    # Detect non-directory entries anywhere inside the RAM disk.
+    first_entry=$(find -P "$RAMDISK" \
+        -xdev -mindepth 1 ! -type d -printf '1' -quit) || return 1
+
+    if [[ -n "$first_entry" ]]; then
+        echo "Warning: $RAMDISK contains files or other non-directory entries."
+    else
+        echo "No non-directory entries found in $RAMDISK."
+    fi
+
+    echo "Unmounting may permanently discard the tmpfs contents."
+
+    read -r -p "Unmount $RAMDISK now? [y/N] " confirm || return 1
+
+    case "$confirm" in
+        y|Y) ;;
+        *)
+            echo "Cancelled."
+            return 0
+            ;;
+    esac
+
+    # Revalidate the mount after confirmation.
+    require_same_mount "$mount_id" || return 1
+    require_no_submounts "$mount_id" || return 1
+
     if (( EUID == 0 )); then
         umount -- "$RAMDISK" || {
-            echo "Unmount failed. It may be in use; inspect with: sudo fuser -vm $RAMDISK" >&2
+            echo "Unmount failed. Inspect with: sudo fuser -vm $RAMDISK" >&2
             return 1
         }
     else
         sudo umount -- "$RAMDISK" || {
-            echo "Unmount failed. It may be in use; inspect with: sudo fuser -vm $RAMDISK" >&2
+            echo "Unmount failed. Inspect with: sudo fuser -vm $RAMDISK" >&2
             return 1
         }
     fi
 
-    echo "Unmounted $RAMDISK. Its tmpfs contents have been discarded."
+    echo "Unmounted $RAMDISK."
+
+    # Remove only the expected Downloads symlink.
+    if [[ -L "$DOWNLOADS_LINK" ]] &&
+       [[ "$(readlink -- "$DOWNLOADS_LINK")" == "$DOWNLOADS_TARGET" ]]; then
+        unlink -- "$DOWNLOADS_LINK" || {
+            echo "Warning: RAM disk unmounted, but symlink removal failed." >&2
+            return 1
+        }
+    fi
 }
 
 case "${1:-}" in
     -h|--help)
         show_help
-        exit 0
         ;;
-esac
-
-case "${1:-}" in
     status|-s|--status)
         show_status
         ;;
