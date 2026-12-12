@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Creates the RAM disk directory structure and Downloads symlink, and provides
+# commands to report RAM disk usage or clear a folder inside it.
+
+# Customise the RAM disk location here.
+RAMDISK="/mnt/ramdisk"
+
+# Add or remove directory paths here to customise the folders created by init.
+DIRS=(
+"$RAMDISK/downloads"
+"$RAMDISK/scratchpads/davinci resolve"
+"$RAMDISK/scratchpads/agent"
+)
+
+# Customise the symlink created by init here.
+DOWNLOADS_LINK="$HOME/Downloads/=tmp="
+DOWNLOADS_TARGET="$RAMDISK/downloads"
+
+show_help() {
+cat <<EOF
+Usage: ${0##*/} [COMMAND]
+
+Manage the RAM disk directory structure.
+
+Commands:
+init, -i, --init      Create the configured folders and Downloads symlink.
+status, -s, --status  Show RAM disk filesystem and folder usage.
+clear, -c, --clear FOLDER
+Delete the contents of a folder inside the RAM disk.
+-h, --help            Show this help message.
+
+With no command, initialisation runs.
+EOF
+}
+
+setup_ramdisk() {
+# Create configured directories and recreate the Downloads symlink.
+echo "Initialising RAM disk structure..."
+
+for dir in "${DIRS[@]}"; do
+mkdir -p "$dir" || return 1
+done
+
+mkdir -p "$(dirname "$DOWNLOADS_LINK")" || return 1
+ln -sfn "$DOWNLOADS_TARGET" "$DOWNLOADS_LINK" || return 1
+
+echo "RAM disk ready."
+}
+
+show_status() {
+# Display RAM disk filesystem capacity and top-level folder sizes.
+df -h "$RAMDISK" || return 1
+du -sh "$RAMDISK"/* 2>/dev/null
+}
+
+clear_folder() {
+# Confirm before deleting contents; reject paths outside the RAM disk.
+local folder="${1:-}"
+
+if [[ -z "$folder" ]]; then
+echo "Error: Specify a folder name (e.g., downloads, scratchpad)." >&2
+return 1
+fi
+
+if [[ "$folder" == */* || "$folder" == "." || "$folder" == ".." ]]; then
+echo "Error: Specify a folder name directly inside $RAMDISK." >&2
+return 1
+fi
+
+local target="$RAMDISK/$folder"
+
+if [[ ! -d "$target" ]]; then
+echo "Folder '$folder' does not exist in $RAMDISK." >&2
+return 1
+fi
+
+read -r -p "Are you sure you want to delete everything inside '$target'? [y/N] " confirm
+
+if [[ "$confirm" == [yY]* ]]; then
+find "$target" -mindepth 1 -delete || return 1
+echo "Cleared contents of $target"
+else
+echo "Cancelled."
+fi
+}
+
+case "${1:-}" in
+-h|--help)
+show_help
+exit 0
+;;
+esac
+
+case "${1:-}" in
+status|-s|--status)
+show_status
+;;
+init|-i|--init|"")
+setup_ramdisk
+;;
+clear|-c|--clear)
+clear_folder "${2:-}"
+;;
+*)
+echo "Unknown command: $1" >&2
+show_help >&2
+exit 1
+;;
+esac
