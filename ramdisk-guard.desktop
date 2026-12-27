@@ -1,0 +1,7 @@
+[Desktop Entry]
+Comment=Confirm before ending the Plasma session
+Exec=/usr/bin/python3 /home/melty/.local/bin/ramdisk-guard.py
+Name=RAM disk guard
+OnlyShowIn=KDE;
+Terminal=false
+Type=Application
