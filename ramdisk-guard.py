@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Warn before Plasma ends the session and on direct logind shutdowns."""
 import os
+import shutil
 import sys
 import tempfile
 from datetime import datetime
@@ -9,7 +10,7 @@ from pathlib import Path
 from PyQt6.QtCore import QEventLoop, QObject, QProcess, Qt, QTimer, pyqtSlot
 from PyQt6.QtDBus import QDBusConnection, QDBusMessage
 from PyQt6.QtGui import QSessionManager
-from PyQt6.QtWidgets import QApplication, QCheckBox, QMessageBox, QProgressDialog
+from PyQt6.QtWidgets import QApplication, QCheckBox, QInputDialog, QMessageBox, QProgressDialog
 
 LOGIN = "org.freedesktop.login1"
 MANAGER = LOGIN + ".Manager"
@@ -41,60 +42,117 @@ def run_rclone(progress, label, args, data=b""):
     return bytes(process.readAllStandardOutput())
 
 
-def transfer(progress, target):
-    common = [str(SOURCE), str(target), "--links", "--one-file-system",
+def transfer(progress, source, target):
+    common = [str(source), str(target), "--links", "--one-file-system",
               "--config", "/dev/null", "--retries", "1"]
-    run_rclone(progress, "Copying RAM disk files…",
-               ["copy", *common, "--metadata", "--create-empty-src-dirs"])
+    run_rclone(progress, "Copying files…",
+               ["copy", *common, "--metadata", "--create-empty-src-dirs",
+                "--checksum", "--immutable"])
     matched = run_rclone(progress, "Verifying file contents…",
-                         ["check", *common, "--download", "--match", "-"])
+                         ["check", *common, "--one-way", "--download", "--match", "-"])
     # --files-from-raw is line based; never move an unverified or misparsed path.
     pending = set(matched.split(b"\n"))
     pending.discard(b"")
-    if pending != source_names():
+    if pending != source_names(source):
         raise OSError("Files changed or could not be verified. No source files moved.")
     if matched:
         # Move only verified names. Refuse to overwrite a checked copy if its source changed.
         run_rclone(progress, "Moving verified files…",
                    ["move", *common, "--checksum", "--immutable", "--disable", "Move,DirMove",
                     "--files-from-raw", "-"], matched)
-    if source_names():
-        raise OSError("Files remain on the RAM disk. Close programs writing there and retry.")
+    if source_names(source):
+        raise OSError(f"Files remain in {source}. Close programs writing there and retry.")
 
 
-def source_names():
+def source_names(source):
     def fail(error):
         raise error
 
     names = set()
-    for root, dirs, files in SOURCE.walk(on_error=fail):
+    for root, dirs, files in source.walk(on_error=fail):
         if any((root / d).is_mount() for d in dirs):
             raise OSError(f"Nested mount under {root}. Unmount it before moving files.")
         for name in files:
             path = root / name
             if "\n" in name or "\r" in name or name.endswith(".rclonelink"):
                 raise OSError(f"Rename this file before moving: {path!r}")
-            relative = os.fsencode(path.relative_to(SOURCE))
+            relative = os.fsencode(path.relative_to(source))
             names.add(relative + b".rclonelink" if path.is_symlink() else relative)
     return names
 
 
-def move_ramdisk():
+def check_mounts():
     if not SOURCE.is_mount() or not ARCHIVE.parent.is_mount() or ARCHIVE.is_symlink():
         raise OSError("Check that /mnt/ramdisk and /mnt/tempsteam are mounted and accessible.")
+
+
+def move_ramdisk():
+    check_mounts()
     ARCHIVE.mkdir(mode=0o700, exist_ok=True)
     target = Path(tempfile.mkdtemp(prefix=datetime.now().strftime("%Y%m%d-%H%M%S-"), dir=ARCHIVE))
-    progress = QProgressDialog("Preparing transfer…", "Cancel logout", 0, 0)
-    progress.setWindowTitle("Save RAM disk before logout")
+    run_transfer(SOURCE, target, "Save RAM disk before logout", "Cancel logout")
+
+
+def run_transfer(source, target, title, cancel):
+    progress = QProgressDialog("Preparing transfer…", cancel, 0, 0)
+    progress.setWindowTitle(title)
     progress.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
     progress.setMinimumDuration(0)
     progress.show()
     try:
-        transfer(progress, target)
+        transfer(progress, source, target)
     except OSError as error:
-        raise OSError(f"{error}\n\nCheck both the RAM disk and:\n{target}") from error
+        raise OSError(f"{error}\n\nCheck both folders:\n{source}\n{target}") from error
     finally:
         progress.close()
+
+
+def saved_versions():
+    versions = {}
+    folders = ARCHIVE.iterdir() if ARCHIVE.is_dir() else []
+    for folder in sorted(folders, reverse=True):
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        sizes = [(root / name).lstat().st_size
+                 for root, _, files in folder.walk() for name in files]
+        if not sizes:
+            continue
+        try:
+            when = datetime.strptime(folder.name[:15], "%Y%m%d-%H%M%S").strftime("%a %d %b %Y, %H:%M:%S")
+        except ValueError:
+            when = folder.name
+        size = sum(sizes)
+        versions[f"{when} — {len(sizes)} files, {size / 2**20:.1f} MiB"] = folder, size
+    return versions
+
+
+def restore():
+    title = "Restore RAM disk files"
+    try:
+        check_mounts()
+        versions = saved_versions()
+        if not versions:
+            QMessageBox.information(None, title, f"No saved files in {ARCHIVE}.")
+            return 0
+        box = QInputDialog()
+        box.setWindowTitle(title)
+        box.setLabelText("Move a saved version back to /mnt/ramdisk.\n"
+                         "Existing files are never overwritten.")
+        box.setComboBoxItems(list(versions))
+        box.setOkButtonText("Move Back")
+        if not box.exec():
+            return 0
+        folder, size = versions[box.textValue()]
+        if size > shutil.disk_usage(SOURCE).free:
+            raise OSError("Not enough free space on the RAM disk for this version.")
+        run_transfer(folder, SOURCE, title, "Cancel")
+        for root, _, _ in folder.walk(top_down=False):
+            root.rmdir()
+    except OSError as error:
+        QMessageBox.critical(None, "Restore failed", str(error))
+        return 1
+    QMessageBox.information(None, title, "Files moved back to /mnt/ramdisk.")
+    return 0
 
 
 def confirm(preview=False):
@@ -188,8 +246,10 @@ def main():
     if sys.argv[1:] == ["--preview"]:
         print("Preview only:", "log out" if confirm(preview=True) else "cancel")
         return 0
+    if sys.argv[1:] == ["--restore"]:
+        return restore()
     if sys.argv[1:] not in ([], ["--check"]):
-        sys.exit("Usage: ramdisk-guard.py [--preview | --check]")
+        sys.exit("Usage: ramdisk-guard.py [--preview | --check | --restore]")
     if not os.environ.get("SESSION_MANAGER") or not app.sessionId():
         sys.exit("Plasma session manager unavailable. Check SESSION_MANAGER and XWayland.")
     app.commitDataRequest.connect(commit, Qt.ConnectionType.DirectConnection)

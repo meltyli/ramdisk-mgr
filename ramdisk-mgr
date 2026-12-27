@@ -25,6 +25,7 @@ Manage the RAM disk directory structure.
 Commands:
 init, -i, --init          Create the configured folders and Downloads symlink.
 status, -s, --status      Show RAM disk filesystem and folder usage.
+restore, -r, --restore    Pick a saved version to move back to the RAM disk.
 clear, -c, --clear FOLDER
                           Delete the contents of a folder inside the RAM disk.
 unmount, -u, --unmount    Confirm and unmount the RAM disk.
@@ -235,6 +236,9 @@ case "${1:-}" in
         ;;
     init|-i|--init|"")
         setup_ramdisk
+        ;;
+    restore|-r|--restore)
+        exec /usr/bin/python3 "$HOME/.local/bin/ramdisk-guard.py" --restore
         ;;
     clear|-c|--clear)
         clear_folder "${2:-}"

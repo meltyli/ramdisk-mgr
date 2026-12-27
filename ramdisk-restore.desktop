@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Restore RAM disk files
+Comment=Move a saved version back to the RAM disk
+Exec=/usr/bin/python3 /home/melty/.local/bin/ramdisk-guard.py --restore
+Icon=edit-undo
+Terminal=false
+Categories=Utility;
