@@ -109,10 +109,7 @@ def run_transfer(source, target, title, cancel):
 
 def saved_versions():
     versions = {}
-    folders = ARCHIVE.iterdir() if ARCHIVE.is_dir() else []
-    for folder in sorted(folders, reverse=True):
-        if folder.is_symlink() or not folder.is_dir():
-            continue
+    for folder in sorted(ARCHIVE.glob("*/"), reverse=True):
         sizes = [(root / name).lstat().st_size
                  for root, _, files in folder.walk() for name in files]
         if not sizes:
@@ -121,8 +118,7 @@ def saved_versions():
             when = datetime.strptime(folder.name[:15], "%Y%m%d-%H%M%S").strftime("%a %d %b %Y, %H:%M:%S")
         except ValueError:
             when = folder.name
-        size = sum(sizes)
-        versions[f"{when} — {len(sizes)} files, {size / 2**20:.1f} MiB"] = folder, size
+        versions[f"{when} — {len(sizes)} files, {sum(sizes) / 2**20:.1f} MiB"] = folder, sum(sizes)
     return versions
 
 
@@ -132,8 +128,7 @@ def restore():
         check_mounts()
         versions = saved_versions()
         if not versions:
-            QMessageBox.information(None, title, f"No saved files in {ARCHIVE}.")
-            return 0
+            raise OSError(f"No saved files in {ARCHIVE}.")
         box = QInputDialog()
         box.setWindowTitle(title)
         box.setLabelText("Move a saved version back to /mnt/ramdisk.\n"
